@@ -14,8 +14,12 @@
 <form action="?" method="post" style="max-width:700px">
  <div class="form-group">
   <label for="tinyfm_root_path">Корневая папка</label>
-  <input type="text" name="root_path" id="tinyfm_root_path" value="[#ROOT_PATH#]" placeholder="[#ROOT_DEFAULT#]" class="form-control">
-  <span class="help-block">Пусто — корень MajorDoMo ([#ROOT_DEFAULT#]).</span>
+  <input type="text" name="root_path" id="tinyfm_root_path" value="[#ROOT_PATH#]" placeholder="[#ROOT_DEFAULT#]" class="form-control" list="tinyfm_roots" autocomplete="off">
+  <datalist id="tinyfm_roots">[#begin ROOTS#]<option value="[#PATH#]" label="[#TITLE#]">[#TITLE#]</option>[#end ROOTS#]</datalist>
+  <span class="help-block">Пусто — корень MajorDoMo ([#ROOT_DEFAULT#]). Можно указать корень диска: «/» или «C:/».
+  Варианты для этого сервера — в выпадающем списке поля (только существующие папки).<br>
+  Папку вне MajorDoMo видят только администраторы; остальным пользователям открывается папка MajorDoMo.<br>
+  Вне веб-корня сайта просмотр и «Открыть» работают через модуль (raw.php).</span>
  </div>
  <div class="checkbox">
   <label><input type="checkbox" name="readonly" value="1"[#if READONLY="1"#] checked[#endif#]> Только чтение</label>
@@ -116,9 +120,16 @@
  <input type="hidden" name="mode" value="download">
 </form>
 [#else#]
-<div style="margin-bottom:8px">
+<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:8px">
  <a href="?view_mode=settings" class="btn btn-default btn-sm"><i class="glyphicon glyphicon-cog"></i> <#LANG_SETUP#></a>
  <a href="[#FM_URL#]" target="_blank" class="btn btn-default btn-sm"><i class="glyphicon glyphicon-new-window"></i> В новом окне</a>
+ <form action="?" method="post" style="flex:1 1 240px;max-width:420px;min-width:0;margin:0" title="Корень (диск) на эту сессию">
+  <input type="hidden" name="root_set" value="1">
+  <select name="root_switch" class="form-control input-sm" style="width:100%" onchange="this.form.submit()">
+   <option value="">Корень из настроек: [#ROOT_CFG_SHOW#]</option>
+   [#begin ROOTS#]<option value="[#PATH#]"[#if SELECTED="1"#] selected[#endif#]>[#LABEL#]</option>[#end ROOTS#]
+  </select>
+ </form>
  [#if READONLY="1"#]<span class="label label-warning">только чтение</span>[#endif#]
  [#if ADMIN_ONLY!="1"#]<span class="label label-danger">доступен всем пользователям</span>[#endif#]
 </div>

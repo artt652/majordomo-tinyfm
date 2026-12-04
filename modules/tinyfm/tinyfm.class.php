@@ -115,7 +115,7 @@ class tinyfm extends module
 
         if ($this->view_mode == 'settings' && $this->mode == 'update') {
             $root = gr('root_path');
-            $root = is_string($root) ? rtrim(trim($root), '/') : '';
+            $root = is_string($root) ? $this->normalizeRoot($root) : '';
             if ($root !== '' && !is_dir($root)) {
                 $out['ERR_ROOT'] = 1;
                 $out['ROOT_PATH'] = htmlspecialchars($root);
@@ -177,6 +177,30 @@ class tinyfm extends module
             }
         }
 
+        // Быстрая смена корня (диска) над окном менеджера: только на эту сессию, только из
+        // списка rootCandidates(); пусто — корень из настроек.
+        $roots = $this->rootCandidates();
+        $switch = gr('root_switch');
+        if (is_string($switch) && gr('root_set')) {
+            if ($switch === '') {
+                unset($session->data['TINYFM_ROOT']);
+            } elseif (isset($roots[$switch])) {
+                $session->data['TINYFM_ROOT'] = $switch;
+            }
+            $this->redirect("?");
+        }
+        $override = isset($session->data['TINYFM_ROOT']) ? (string)$session->data['TINYFM_ROOT'] : '';
+        $out['ROOTS'] = array();
+        foreach ($roots as $path => $title) {
+            $out['ROOTS'][] = array(
+                'PATH' => htmlspecialchars($path),
+                'TITLE' => htmlspecialchars($title),
+                'LABEL' => htmlspecialchars($title === $path ? $path : $title . ' — ' . $path),
+                'SELECTED' => $path === $override ? 1 : 0,
+            );
+        }
+        $out['ROOT_CFG_SHOW'] = htmlspecialchars($root_cfg !== '' ? $root_cfg : rtrim(ROOT, '/'));
+
         // Пропуск для config.php файлового менеджера. Хранится в сессии MajorDoMo
         // и снимается вместе с ней (выход из панели удаляет AUTHORIZED).
         $this->issuePass('admin', '', $open_panel, 'panel');
@@ -214,7 +238,7 @@ class tinyfm extends module
             $this->issuePass('admin', '', 1, 'front');
         } elseif (!empty($user['ID']) && (!empty($user['IS_ADMIN']) || !$admin_only)) {
             // Права пользователя config.php перепроверяет по БД на каждом запросе
-            $this->issuePass('user', $user['USERNAME'], 0, 'front');
+            $this->issuePass('user', $user['USERNAME'], 0, 'front', !empty($user['IS_ADMIN']));
         } else {
             $out['ACCESS_DENIED'] = 1;
             $out['ADMIN_ONLY'] = $admin_only ? 1 : 0;
@@ -322,18 +346,26 @@ class tinyfm extends module
      * THEME_SRC 'panel' — тема панели: SETTINGS_THEME + cookie "theme" (common_header.html);
      * THEME_SRC 'front' — тема фронтенда: THEME (application.class.php) или SETTINGS_THEME.
      */
-    function issuePass($mode, $username, $open_panel, $theme_src = 'panel')
+    function issuePass($mode, $username, $open_panel, $theme_src = 'panel', $is_admin = true)
     {
         global $session;
+        // Корень: из настроек; администратору панели — с учётом быстрой смены (TINYFM_ROOT);
+        // не администратору — только внутри папки MajorDoMo (config.php перепроверяет по БД).
+        $root = isset($this->config['ROOT_PATH']) ? (string)$this->config['ROOT_PATH'] : '';
+        if ($mode === 'admin' && !empty($session->data['TINYFM_ROOT']) && is_string($session->data['TINYFM_ROOT'])) {
+            $root = $session->data['TINYFM_ROOT'];
+        }
+        if ($root === '' || !is_dir($root) || (!$is_admin && !$this->isInsideMjd($root))) {
+            $root = rtrim(ROOT, '/');
+        }
         $site_theme = defined('SETTINGS_THEME') ? (string)SETTINGS_THEME : '';
         if ($theme_src === 'front' && defined('THEME')) {
             $site_theme = (string)THEME;
         }
-        $root_cfg = isset($this->config['ROOT_PATH']) ? (string)$this->config['ROOT_PATH'] : '';
         $session->data['TINYFM'] = array(
             'MODE' => $mode,
             'USER' => (string)$username,
-            'ROOT' => ($root_cfg !== '' && is_dir($root_cfg)) ? $root_cfg : rtrim(ROOT, '/'),
+            'ROOT' => $root,
             'READONLY' => !empty($this->config['READONLY']) ? 1 : 0,
             'TZ' => date_default_timezone_get(),
             'OPEN_PANEL' => $open_panel ? 1 : 0,
@@ -346,6 +378,113 @@ class tinyfm extends module
             'HLJS_THEME' => isset($this->config['HLJS_THEME']) ? (string)$this->config['HLJS_THEME'] : '',
             'TS' => time(),
         );
+    }
+
+    /**
+     * Нормализация корня из настроек: «/», «C:», «C:\\», «C:/» — корень диска («/», «C:/»);
+     * остальное — без завершающего разделителя. На Windows «\\» → «/».
+     */
+    function normalizeRoot($root)
+    {
+        $root = trim((string)$root);
+        if ($root === '') {
+            return '';
+        }
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $root = str_replace('\\', '/', $root);
+        }
+        if (preg_match('#^([A-Za-z]):[/\\\\]?$#', $root, $m)) {
+            return strtoupper($m[1]) . ':/';
+        }
+        if (preg_match('#^/+$#', $root)) {
+            return '/';
+        }
+        return rtrim($root, '/');
+    }
+
+    /**
+     * Папка внутри папки MajorDoMo (или она сама)
+     */
+    function isInsideMjd($path)
+    {
+        $p = realpath($path);
+        $r = realpath(ROOT);
+        if ($p === false || $r === false) {
+            return false;
+        }
+        $norm = function ($x) {
+            $x = rtrim(str_replace('\\', '/', $x), '/') . '/';
+            return DIRECTORY_SEPARATOR === '\\' ? strtolower($x) : $x;
+        };
+        return strpos($norm($p), $norm($r)) === 0;
+    }
+
+    /**
+     * Варианты корня для подсказок в настройках и быстрой смены: только существующие и
+     * доступные на чтение папки этого сервера. Путь => подпись.
+     * Список кэшируется в сессии на 10 минут: на Windows опрос дисков C:–Z: может
+     * подтормаживать (отключённые сетевые диски).
+     */
+    function rootCandidates()
+    {
+        global $session;
+        $cache = isset($session->data['TINYFM_ROOTS']) ? $session->data['TINYFM_ROOTS'] : null;
+        if (is_array($cache) && isset($cache['TS'], $cache['LIST']) && is_array($cache['LIST'])
+            && time() - (int)$cache['TS'] < 600) {
+            return $cache['LIST'];
+        }
+        $win = DIRECTORY_SEPARATOR === '\\';
+        $mjd = rtrim(str_replace('\\', '/', ROOT), '/');
+        $items = array(array($mjd, 'MajorDoMo'));
+        if ($win) {
+            foreach (range('C', 'Z') as $letter) {
+                $items[] = array($letter . ':/', 'Диск ' . $letter . ':');
+            }
+        } else {
+            $items[] = array('/', 'Корень диска');
+            // Removable/attached disks only: /media/<x>[/<y>], /run/media/<user>/<x>, /mnt/<x>,
+            // SD card /storage/XXXX-XXXX, Synology /volumeN
+            $mounts = @file('/proc/mounts', FILE_IGNORE_NEW_LINES);
+            if (is_array($mounts)) {
+                foreach ($mounts as $line) {
+                    $f = explode(' ', $line);
+                    if (!isset($f[1])) {
+                        continue;
+                    }
+                    $mp = str_replace(array('\\040', '\\011'), array(' ', "\t"), $f[1]);
+                    if (preg_match('#^(/media/[^/]+(/[^/]+)?|/run/media/[^/]+/[^/]+|/mnt/[^/]+|/storage/[0-9A-F]{4}-[0-9A-F]{4}|/volume\d+)$#i', $mp)) {
+                        $items[] = array($mp, 'Диск');
+                    }
+                }
+            }
+            $items[] = array('/var/www/html', 'Веб-корень');
+            $items[] = array('/storage/emulated/0', 'Android: общая память');
+            $items[] = array('/data/data/com.termux/files', 'Termux');
+        }
+        $home = getenv($win ? 'USERPROFILE' : 'HOME');
+        if (is_string($home) && $home !== '') {
+            $items[] = array(str_replace('\\', '/', $home), 'Домашняя папка');
+        }
+        $list = array();
+        $seen = array();
+        foreach ($items as $item) {
+            list($path, $title) = $item;
+            if (!@is_dir($path) || !@is_readable($path)) {
+                continue;
+            }
+            $real = @realpath($path);
+            $key = $real !== false ? str_replace('\\', '/', $real) : $path;
+            if ($win) {
+                $key = strtolower($key);
+            }
+            if (isset($seen[$key])) {
+                continue;
+            }
+            $seen[$key] = 1;
+            $list[$path] = $title;
+        }
+        $session->data['TINYFM_ROOTS'] = array('TS' => time(), 'LIST' => $list);
+        return $list;
     }
 
     function assetsInstalled()

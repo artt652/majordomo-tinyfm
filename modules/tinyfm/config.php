@@ -70,8 +70,10 @@ if (isset($_COOKIE['prj']) && is_string($_COOKIE['prj'])
 // пользователь существует и (IS_ADMIN=1 или «Только для администраторов» выключено).
 // Так включение галочки в настройках отзывает доступ сразу, а не по истечении сессии.
 if (!function_exists('tinyfm_db_user_allowed')) {
-    function tinyfm_db_user_allowed($username)
+    // $is_admin_out — IS_ADMIN пользователя (true/false), для ограничения корня
+    function tinyfm_db_user_allowed($username, &$is_admin_out = null)
     {
+        $is_admin_out = false;
         $mjd_config = realpath(__DIR__ . '/../../config.php');
         if (!$mjd_config || !is_readable($mjd_config) || !function_exists('mysqli_connect')) {
             return false;
@@ -98,6 +100,7 @@ if (!function_exists('tinyfm_db_user_allowed')) {
                 $found = mysqli_stmt_fetch($stmt) === true;
                 mysqli_stmt_close($stmt);
                 if ($found) {
+                    $is_admin_out = !empty($is_admin);
                     if (!empty($is_admin)) {
                         $allowed = true;
                     } else {
@@ -125,15 +128,17 @@ if (!function_exists('tinyfm_db_user_allowed')) {
 $tinyfm_flag = (is_array($tinyfm_session) && isset($tinyfm_session['TINYFM']) && is_array($tinyfm_session['TINYFM']))
     ? $tinyfm_session['TINYFM'] : null;
 $tinyfm_allowed = false;
+$tinyfm_is_admin = false; // администратор: панель или пользователь с IS_ADMIN=1
 if ($tinyfm_flag !== null) {
     $tinyfm_mode = isset($tinyfm_flag['MODE']) ? $tinyfm_flag['MODE'] : 'admin';
     if ($tinyfm_mode === 'admin') {
         $tinyfm_allowed = !empty($tinyfm_session['AUTHORIZED']) || !empty($tinyfm_flag['OPEN_PANEL']);
+        $tinyfm_is_admin = $tinyfm_allowed;
     } elseif ($tinyfm_mode === 'user') {
         $tinyfm_user = isset($tinyfm_flag['USER']) && is_string($tinyfm_flag['USER']) ? $tinyfm_flag['USER'] : '';
         $tinyfm_allowed = $tinyfm_user !== ''
             && isset($tinyfm_session['SITE_USERNAME']) && $tinyfm_session['SITE_USERNAME'] === $tinyfm_user
-            && tinyfm_db_user_allowed($tinyfm_user);
+            && tinyfm_db_user_allowed($tinyfm_user, $tinyfm_is_admin);
     }
     unset($tinyfm_mode, $tinyfm_user);
 }
@@ -163,16 +168,45 @@ $tinyfm_root = '';
 if (!empty($tinyfm_flag['ROOT']) && is_string($tinyfm_flag['ROOT'])) {
     $tinyfm_root = realpath($tinyfm_flag['ROOT']);
 }
+$tinyfm_mjd_root = realpath(__DIR__ . '/../..');
 if (!$tinyfm_root || !is_dir($tinyfm_root)) {
-    $tinyfm_root = realpath(__DIR__ . '/../..');
+    $tinyfm_root = $tinyfm_mjd_root;
+}
+// Корень вне папки MajorDoMo — только для администраторов. Модуль выдаёт такой пропуск
+// только им, а здесь — повторная проверка по БД на каждом запросе (IS_ADMIN могли снять).
+if (!$tinyfm_is_admin && $tinyfm_mjd_root) {
+    $tinyfm_cmp = function ($p) {
+        $p = rtrim(str_replace('\\', '/', $p), '/') . '/';
+        return DIRECTORY_SEPARATOR === '\\' ? strtolower($p) : $p;
+    };
+    if (strpos($tinyfm_cmp($tinyfm_root), $tinyfm_cmp($tinyfm_mjd_root)) !== 0) {
+        $tinyfm_root = $tinyfm_mjd_root;
+    }
+    unset($tinyfm_cmp);
 }
 $root_path = $tinyfm_root;
+// Корень диска («/», «C:\»): upstream делает rtrim($root_path, '\\/') и из «/» получает
+// пустую строку («Путь до корня "" не найден»), а из «C:\» — «C:» (на Windows это текущая
+// папка диска C, а не его корень). «/.» и «C:/.» — тот же корень, но rtrim их не портит;
+// пути внутри получаются вида «/./etc» — для PHP и ОС это обычный абсолютный путь.
+if (preg_match('#^(/|[A-Za-z]:[\\\\/])$#', $tinyfm_root)) {
+    $root_path = rtrim(str_replace('\\', '/', $tinyfm_root), '/') . '/.';
+}
 
 // URL для прямых ссылок на файлы: только если папка внутри DOCUMENT_ROOT
 $root_url = '';
+$tinyfm_in_docroot = false;
 $tinyfm_docroot = isset($_SERVER['DOCUMENT_ROOT']) ? realpath($_SERVER['DOCUMENT_ROOT']) : false;
-if ($tinyfm_docroot && strpos($tinyfm_root . '/', rtrim($tinyfm_docroot, '/') . '/') === 0) {
-    $root_url = trim(substr($tinyfm_root, strlen(rtrim($tinyfm_docroot, '/'))), '/');
+if ($tinyfm_docroot) {
+    $tinyfm_norm = function ($p) {
+        $p = rtrim(str_replace('\\', '/', $p), '/') . '/';
+        return DIRECTORY_SEPARATOR === '\\' ? strtolower($p) : $p;
+    };
+    if (strpos($tinyfm_norm($tinyfm_root), $tinyfm_norm($tinyfm_docroot)) === 0) {
+        $tinyfm_in_docroot = true;
+        $root_url = trim(str_replace('\\', '/', substr($tinyfm_root, strlen(rtrim($tinyfm_docroot, '/\\')))), '/');
+    }
+    unset($tinyfm_norm);
 }
 
 // Адреса без хоста. Upstream строит абсолютные URL из HTTP_HOST:
@@ -185,7 +219,14 @@ if (!defined('FM_SELF_URL') && isset($_SERVER['PHP_SELF'])) {
     define('FM_SELF_URL', (string)$_SERVER['PHP_SELF']);
 }
 if (!defined('FM_ROOT_URL')) {
-    define('FM_ROOT_URL', $root_url !== '' ? '/' . $root_url : '');
+    if ($tinyfm_in_docroot) {
+        define('FM_ROOT_URL', $root_url !== '' ? '/' . $root_url : '');
+    } else {
+        // Root outside the site: direct links go through raw.php (TFM appends "/<path>/<file>")
+        $tinyfm_self_dir = isset($_SERVER['SCRIPT_NAME']) ? str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'])) : '/modules/tinyfm';
+        define('FM_ROOT_URL', rtrim($tinyfm_self_dir, '/') . '/raw.php?f=');
+        unset($tinyfm_self_dir);
+    }
 }
 
 // Часовой пояс — как в MajorDoMo (SITE_TIMEZONE)
@@ -471,9 +512,27 @@ if (!function_exists('tinyfm_ui_fix')) {
 
     function tinyfm_ui_fix($buffer)
     {
-        global $lang;
+        global $lang, $root_path;
         if ($buffer === '' || strpos($buffer, '<') === false) {
             return $buffer;
+        }
+        // Корень диска передан в TFM как «/.» / «C:/.» (см. выше) — в подписях путей
+        // («Полный путь», «Исходная папка») показываем «/srv/…», а не «/./srv/…».
+        // Только после </strong>: содержимое файлов TFM выводит экранированным.
+        // PDF: the browser's own viewer instead of Google/Microsoft (they cannot reach a LAN server)
+        $buffer = preg_replace(
+            '#<iframe src="https://(?:docs\.google\.com/viewer\?embedded=true&hl=en&url=|view\.officeapps\.live\.com/op/embed\.aspx\?src=)([^"]*?\.pdf)" frameborder="no" style="width:100%;min-height:460px">#i',
+            '<iframe src="$1" frameborder="no" style="width:100%;height:80vh;min-height:460px">',
+            $buffer,
+            1
+        );
+        if (is_string($root_path) && substr($root_path, -2) === '/.') {
+            $base = substr($root_path, 0, -1);
+            $buffer = str_replace(
+                array('</strong> ' . $root_path . '/', '</strong>: ' . $root_path . '/'),
+                array('</strong> ' . $base, '</strong>: ' . $base),
+                $buffer
+            );
         }
         $ru = (isset($lang) && $lang === 'ru');
         $map = array(
