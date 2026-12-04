@@ -512,9 +512,15 @@ if (!function_exists('tinyfm_ui_fix')) {
 
     function tinyfm_ui_fix($buffer)
     {
-        global $lang, $root_path;
+        global $lang, $root_path, $tinyfm_is_admin;
         if ($buffer === '' || strpos($buffer, '<') === false) {
             return $buffer;
+        }
+        // Copy dialog: hint for another Windows drive (handled by tinyfm_xfer_finish)
+        if (DIRECTORY_SEPARATOR === '\\' && !empty($tinyfm_is_admin) && strpos($buffer, 'id="inp_copy_to"') !== false) {
+            $buffer = preg_replace('#(<input type="text" name="copy_to" id="inp_copy_to"[^>]*>)#',
+                '$1 <small class="text-muted">' . ($lang === 'ru' ? 'другой диск: D:/папка' : 'another drive: D:/folder') . '</small>',
+                $buffer, 1);
         }
         // Корень диска передан в TFM как «/.» / «C:/.» (см. выше) — в подписях путей
         // («Полный путь», «Исходная папка») показываем «/srv/…», а не «/./srv/…».
@@ -638,6 +644,140 @@ if (!function_exists('tinyfm_output_filter')) {
         return tinyfm_editor_fix($buffer);
     }
 }
+// Copy/move that TFM cannot do itself, finished after TFM handled the request:
+// - folder move between filesystems (PHP rename() fails with EXDEV) -> copy + delete;
+// - copy/move to another Windows drive ("D:/dir" in the copy dialog), admins only.
+if (!function_exists('tinyfm_xfer_finish')) {
+    function tinyfm_xfer_path($p)
+    {
+        return function_exists('fm_clean_path') ? fm_clean_path((string)$p) : trim((string)$p, '/');
+    }
+
+    // Copy then delete; removes a partial copy on failure
+    function tinyfm_xfer_move($from, $dest)
+    {
+        if (!fm_rcopy($from, $dest)) {
+            if (file_exists($dest)) {
+                fm_rdelete($dest);
+            }
+            return false;
+        }
+        return fm_rdelete($from);
+    }
+
+    function tinyfm_xfer_other_fs($from, $dest)
+    {
+        $a = @stat($from);
+        $b = @stat(dirname($dest));
+        return $a && $b && $a['dev'] !== $b['dev'];
+    }
+
+    function tinyfm_xfer_finish($drive_to, $is_admin)
+    {
+        if (!defined('FM_ROOT_PATH') || FM_READONLY || session_status() !== PHP_SESSION_ACTIVE
+            || !function_exists('fm_rcopy') || !function_exists('fm_rdelete')
+        ) {
+            return;
+        }
+        @set_time_limit(0);
+        @ignore_user_abort(true);
+        $base = FM_ROOT_PATH . (FM_PATH !== '' ? '/' . FM_PATH : '');
+
+        // Single item: ?copy=...&finish&move
+        if (isset($_GET['copy'], $_GET['finish'], $_GET['move']) && $drive_to === null) {
+            $copy = tinyfm_xfer_path(urldecode($_GET['copy']));
+            $from = FM_ROOT_PATH . '/' . $copy;
+            $dest = $base . '/' . basename($from);
+            if ($copy !== '' && is_dir($from) && !is_link($from) && !file_exists($dest)
+                && tinyfm_xfer_other_fs($from, $dest)
+            ) {
+                if (tinyfm_xfer_move($from, $dest)) {
+                    fm_set_msg(sprintf(lng('Moved from') . ' <b>%s</b> ' . lng('to') . ' <b>%s</b>',
+                        fm_enc($copy), fm_enc(trim(FM_PATH . '/' . basename($from), '/'))));
+                }
+            }
+            return;
+        }
+
+        // Group: file[] + copy_to (+ move)
+        if (!isset($_POST['file'], $_POST['finish'], $_POST['token']) || !is_array($_POST['file'])
+            || empty($_SESSION['token']) || !hash_equals($_SESSION['token'], (string)$_POST['token'])
+        ) {
+            return;
+        }
+        $move = isset($_POST['move']);
+        if ($drive_to !== null) {
+            if (!$is_admin) {
+                fm_set_msg(isset($GLOBALS['lang']) && $GLOBALS['lang'] === 'ru'
+                    ? 'Копирование на другой диск доступно только администраторам'
+                    : 'Copying to another drive is for administrators only', 'error');
+                return;
+            }
+            $to = rtrim(str_replace('\\', '/', $drive_to), '/');
+            if (in_array('..', explode('/', $to), true) || (!is_dir($to) && !@mkdir($to, 0777, true))) {
+                fm_set_msg(lng('Unable to create destination folder'), 'error');
+                return;
+            }
+        } elseif ($move && isset($_POST['copy_to'])) {
+            $to = FM_ROOT_PATH;
+            $copy_to = tinyfm_xfer_path($_POST['copy_to']);
+            if ($copy_to !== '') {
+                $to .= '/' . $copy_to;
+            }
+        } else {
+            return;
+        }
+        $errors = 0;
+        $done = 0;
+        foreach ($_POST['file'] as $f) {
+            $f = tinyfm_xfer_path($f);
+            if ($f === '') {
+                continue;
+            }
+            $from = $base . '/' . $f;
+            $dest = $to . '/' . basename($f);
+            if ($drive_to !== null) {
+                if (!file_exists($from)) {
+                    $errors++;
+                } elseif ($move ? tinyfm_xfer_move($from, $dest) : fm_rcopy($from, $dest)) {
+                    $done++;
+                } else {
+                    $errors++;
+                }
+            } elseif (is_dir($from) && !is_link($from) && !file_exists($dest) && tinyfm_xfer_other_fs($from, $dest)) {
+                // TFM's rename() left this folder in place
+                if (tinyfm_xfer_move($from, $dest)) {
+                    $done++;
+                } else {
+                    $errors++;
+                }
+            } elseif (file_exists($from)) {
+                $errors++; // TFM failed on it for another reason
+            }
+        }
+        if ($drive_to === null && $done === 0) {
+            return; // nothing was ours: keep TFM's own message
+        }
+        if ($errors === 0) {
+            fm_set_msg($move ? lng('Selected files and folders moved') : lng('Selected files and folders copied'));
+        } else {
+            fm_set_msg($move ? lng('Error while moving items') : lng('Error while copying items'), 'error');
+        }
+    }
+}
+$tinyfm_drive_to = null;
+if (DIRECTORY_SEPARATOR === '\\' && isset($_POST['file'], $_POST['copy_to'], $_POST['finish'])
+    && preg_match('#^[A-Za-z]:[\\\\/]#', trim((string)$_POST['copy_to']))
+) {
+    // Another drive: TFM would treat it as a subfolder of the root, so make TFM stop with
+    // "Paths must be not equal" (after its token check) and copy in tinyfm_xfer_finish()
+    $tinyfm_drive_to = trim((string)$_POST['copy_to']);
+    $_POST['copy_to'] = isset($_GET['p']) ? $_GET['p'] : (isset($_POST['p']) ? $_POST['p'] : '');
+}
+if (isset($_GET['copy'], $_GET['finish'], $_GET['move']) || isset($_POST['move']) || $tinyfm_drive_to !== null) {
+    register_shutdown_function('tinyfm_xfer_finish', $tinyfm_drive_to, $tinyfm_is_admin);
+}
+
 // Скачивание файлов TFM делает while (ob_get_level()) ob_end_clean(); —
 // буфер снимается и бинарные данные идут мимо этого обработчика.
 // Совпасть с «<div id="editor"» или «</body>» содержимое файлов не может:
