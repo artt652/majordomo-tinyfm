@@ -244,7 +244,37 @@ $datetime_format = 'd.m.Y H:i';
 // Фронтенд (/apps/tinyfm.html): THEME из application.class.php.
 if (!empty($tinyfm_flag['THEME_SYNC'])) {
     $tinyfm_site_theme = isset($tinyfm_flag['THEME']) && is_string($tinyfm_flag['THEME']) ? $tinyfm_flag['THEME'] : '';
-    if (isset($tinyfm_flag['THEME_SRC']) && $tinyfm_flag['THEME_SRC'] === 'front') {
+    $tinyfm_front = isset($tinyfm_flag['THEME_SRC']) && $tinyfm_flag['THEME_SRC'] === 'front';
+    if (!empty($tinyfm_flag['THEME_MJ'])) {
+        // Same as MJ_THEME in MajorDoMo load_settings.php: panel_theme cookie (panel only),
+        // legacy theme_manual+theme, then the setting; auto = light 07:00-19:00 server time
+        $tinyfm_theme = $tinyfm_site_theme;
+        if (!$tinyfm_front) {
+            $tinyfm_ck = '';
+            if (!empty($_COOKIE['panel_theme']) && is_string($_COOKIE['panel_theme'])) {
+                $tinyfm_ck = $_COOKIE['panel_theme'];
+            } elseif (!empty($_COOKIE['theme_manual']) && !empty($_COOKIE['theme']) && is_string($_COOKIE['theme'])) {
+                $tinyfm_ck = $_COOKIE['theme'];
+            }
+            if (in_array($tinyfm_ck, array('dark', 'light', 'auto'), true)) {
+                $tinyfm_theme = $tinyfm_ck;
+            }
+            unset($tinyfm_ck);
+        }
+        if ($tinyfm_theme === 'auto') {
+            try {
+                $tinyfm_now = new DateTime('now', new DateTimeZone(!empty($tinyfm_flag['TZ']) ? $tinyfm_flag['TZ'] : date_default_timezone_get()));
+            } catch (Exception $e) {
+                $tinyfm_now = new DateTime('now');
+            }
+            $tinyfm_hour = (int)$tinyfm_now->format('H');
+            $tinyfm_theme = ($tinyfm_hour >= 7 && $tinyfm_hour < 19) ? 'light' : 'dark';
+            unset($tinyfm_now, $tinyfm_hour);
+        }
+        if ($tinyfm_theme !== 'dark') {
+            $tinyfm_theme = 'light';
+        }
+    } elseif ($tinyfm_front) {
         $tinyfm_theme = ($tinyfm_site_theme === 'dark') ? 'dark' : 'light';
     } else {
         $tinyfm_cookie = (isset($_COOKIE['theme']) && is_string($_COOKIE['theme'])) ? $_COOKIE['theme'] : 'light';
@@ -265,7 +295,7 @@ if (!empty($tinyfm_flag['THEME_SYNC'])) {
         $ace_theme = 'textmate';
         $highlightjs_style = 'vs';
     }
-    unset($tinyfm_site_theme, $tinyfm_theme, $tinyfm_cookie, $tinyfm_cfg);
+    unset($tinyfm_site_theme, $tinyfm_theme, $tinyfm_cookie, $tinyfm_cfg, $tinyfm_front);
 }
 
 // Темы, выбранные в настройках модуля, — поверх автоматических (пусто = автоматически:

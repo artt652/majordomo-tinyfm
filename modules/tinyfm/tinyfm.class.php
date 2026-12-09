@@ -359,7 +359,10 @@ class tinyfm extends module
             $root = rtrim(ROOT, '/');
         }
         $site_theme = defined('SETTINGS_THEME') ? (string)SETTINGS_THEME : '';
-        if ($theme_src === 'front' && defined('THEME')) {
+        // MajorDoMo with MJ_THEME (light/dark/auto, panel_theme cookie): config.php resolves it
+        // per request; older versions: layout THEME for the front end
+        $theme_mj = defined('MJ_THEME');
+        if (!$theme_mj && $theme_src === 'front' && defined('THEME')) {
             $site_theme = (string)THEME;
         }
         $session->data['TINYFM'] = array(
@@ -372,6 +375,7 @@ class tinyfm extends module
             'THEME_SYNC' => $this->isThemeSync() ? 1 : 0,
             'THEME_SRC' => $theme_src === 'front' ? 'front' : 'panel',
             'THEME' => $site_theme,
+            'THEME_MJ' => $theme_mj ? 1 : 0,
             'LANG_SYNC' => $this->isLangSync() ? 1 : 0,
             'LANG' => defined('SETTINGS_SITE_LANGUAGE') ? (string)SETTINGS_SITE_LANGUAGE : '',
             'ACE_THEME' => isset($this->config['ACE_THEME']) ? (string)$this->config['ACE_THEME'] : '',
