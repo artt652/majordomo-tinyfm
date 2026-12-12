@@ -382,6 +382,10 @@ class tinyfm extends module
             'HLJS_THEME' => isset($this->config['HLJS_THEME']) ? (string)$this->config['HLJS_THEME'] : '',
             'TS' => time(),
         );
+        // Roots for the clipboard / copy-dialog hints (path => title), admins only
+        if ($is_admin) {
+            $session->data['TINYFM']['ROOTS'] = $this->rootCandidates();
+        }
     }
 
     /**

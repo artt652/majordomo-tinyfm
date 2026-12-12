@@ -409,6 +409,35 @@ $ext_language['conf'] = 'ini';
 $ext_language['cnf'] = 'ini';
 $ext_language['sh'] = 'sh';
 
+// Known roots (path => title) for the clipboard and copy-dialog hints: admins only
+$tinyfm_roots = array();
+if ($tinyfm_is_admin && isset($tinyfm_flag['ROOTS']) && is_array($tinyfm_flag['ROOTS'])) {
+    foreach ($tinyfm_flag['ROOTS'] as $tinyfm_rp => $tinyfm_rt) {
+        if (is_string($tinyfm_rp) && $tinyfm_rp !== '' && is_string($tinyfm_rt)) {
+            $tinyfm_roots[$tinyfm_rp] = $tinyfm_rt;
+        }
+    }
+    unset($tinyfm_rp, $tinyfm_rt);
+}
+
+if (!function_exists('tinyfm_t')) {
+    function tinyfm_t($key)
+    {
+        static $dict = null;
+        if ($dict === null) {
+            $dict = @include __DIR__ . '/i18n.php';
+            if (!is_array($dict)) {
+                $dict = array();
+            }
+        }
+        $lng = isset($GLOBALS['lang']) && is_string($GLOBALS['lang']) ? $GLOBALS['lang'] : 'en';
+        if (isset($dict[$lng][$key])) {
+            return $dict[$lng][$key];
+        }
+        return isset($dict['en'][$key]) ? $dict['en'][$key] : $key;
+    }
+}
+
 unset($tinyfm_session, $tinyfm_flag, $tinyfm_allowed, $tinyfm_root, $tinyfm_docroot);
 
 // --- Локальные библиотеки вместо CDN ---
@@ -566,15 +595,9 @@ if (!function_exists('tinyfm_ui_fix')) {
 
     function tinyfm_ui_fix($buffer)
     {
-        global $lang, $root_path, $tinyfm_is_admin;
+        global $lang, $root_path;
         if ($buffer === '' || strpos($buffer, '<') === false) {
             return $buffer;
-        }
-        // Copy dialog: hint for another Windows drive (handled by tinyfm_xfer_finish)
-        if (DIRECTORY_SEPARATOR === '\\' && !empty($tinyfm_is_admin) && strpos($buffer, 'id="inp_copy_to"') !== false) {
-            $buffer = preg_replace('#(<input type="text" name="copy_to" id="inp_copy_to"[^>]*>)#',
-                '$1 <small class="text-muted">' . ($lang === 'ru' ? 'другой диск: D:/папка' : 'another drive: D:/folder') . '</small>',
-                $buffer, 1);
         }
         // Корень диска передан в TFM как «/.» / «C:/.» (см. выше) — в подписях путей
         // («Полный путь», «Исходная папка») показываем «/srv/…», а не «/./srv/…».
@@ -695,6 +718,7 @@ if (!function_exists('tinyfm_output_filter')) {
     {
         $buffer = tinyfm_local_assets($buffer);
         $buffer = tinyfm_ui_fix($buffer);
+        $buffer = tinyfm_clip_ui($buffer);
         return tinyfm_editor_fix($buffer);
     }
 }
@@ -717,6 +741,39 @@ if (!function_exists('tinyfm_xfer_finish')) {
             return false;
         }
         return fm_rdelete($from);
+    }
+
+    function tinyfm_xfer_norm($p)
+    {
+        $p = rtrim(str_replace(array('\\', '/./'), '/', (string)$p), '/');
+        return DIRECTORY_SEPARATOR === '\\' ? strtolower($p) : $p;
+    }
+
+    function tinyfm_xfer_inside($path, $base)
+    {
+        $path = tinyfm_xfer_norm($path);
+        $base = tinyfm_xfer_norm($base);
+        return $base === '' || $path === $base || strpos($path, $base . '/') === 0;
+    }
+
+    // Copy-dialog target outside the current root: a Windows drive path, or a path inside one of
+    // the known roots ("/" excluded, so "/dir" keeps TFM's meaning "dir under the current root")
+    function tinyfm_copy_abs($p, $roots)
+    {
+        $p = trim((string)$p);
+        if (preg_match('#^[A-Za-z]:[\\\\/]#', $p)) {
+            return DIRECTORY_SEPARATOR === '\\' ? $p : null;
+        }
+        if ($p === '' || $p[0] !== '/') {
+            return null;
+        }
+        foreach ($roots as $r => $t) {
+            $r = (string)$r;
+            if (tinyfm_xfer_norm($r) !== '' && tinyfm_xfer_inside($p, $r)) {
+                return $p;
+            }
+        }
+        return null;
     }
 
     function tinyfm_xfer_other_fs($from, $dest)
@@ -762,9 +819,7 @@ if (!function_exists('tinyfm_xfer_finish')) {
         $move = isset($_POST['move']);
         if ($drive_to !== null) {
             if (!$is_admin) {
-                fm_set_msg(isset($GLOBALS['lang']) && $GLOBALS['lang'] === 'ru'
-                    ? 'Копирование на другой диск доступно только администраторам'
-                    : 'Copying to another drive is for administrators only', 'error');
+                fm_set_msg(tinyfm_t('xfer_admin'), 'error');
                 return;
             }
             $to = rtrim(str_replace('\\', '/', $drive_to), '/');
@@ -793,7 +848,7 @@ if (!function_exists('tinyfm_xfer_finish')) {
             if ($drive_to !== null) {
                 if (!file_exists($from)) {
                     $errors++;
-                } elseif ($move ? tinyfm_xfer_move($from, $dest) : fm_rcopy($from, $dest)) {
+                } elseif ($move ? (@rename($from, $dest) || tinyfm_xfer_move($from, $dest)) : fm_rcopy($from, $dest)) {
                     $done++;
                 } else {
                     $errors++;
@@ -820,16 +875,262 @@ if (!function_exists('tinyfm_xfer_finish')) {
     }
 }
 $tinyfm_drive_to = null;
-if (DIRECTORY_SEPARATOR === '\\' && isset($_POST['file'], $_POST['copy_to'], $_POST['finish'])
-    && preg_match('#^[A-Za-z]:[\\\\/]#', trim((string)$_POST['copy_to']))
+if (isset($_POST['file'], $_POST['copy_to'], $_POST['finish'])
+    && ($tinyfm_abs_to = tinyfm_copy_abs($_POST['copy_to'], $tinyfm_roots)) !== null
 ) {
-    // Another drive: TFM would treat it as a subfolder of the root, so make TFM stop with
+    // Another drive or root: TFM would treat it as a subfolder of the root, so make TFM stop with
     // "Paths must be not equal" (after its token check) and copy in tinyfm_xfer_finish()
-    $tinyfm_drive_to = trim((string)$_POST['copy_to']);
+    $tinyfm_drive_to = $tinyfm_abs_to;
     $_POST['copy_to'] = isset($_GET['p']) ? $_GET['p'] : (isset($_POST['p']) ? $_POST['p'] : '');
 }
+unset($tinyfm_abs_to);
 if (isset($_GET['copy'], $_GET['finish'], $_GET['move']) || isset($_POST['move']) || $tinyfm_drive_to !== null) {
     register_shutdown_function('tinyfm_xfer_finish', $tinyfm_drive_to, $tinyfm_is_admin);
+}
+
+// Clipboard across roots/drives: copy/cut stores absolute paths in the TFM session, paste copies
+// into the current folder. Requests go through TFM's own AJAX entry (token check, then exit()
+// on the unknown type), the work is done in a shutdown function; the page then reloads.
+if (!function_exists('tinyfm_clip_run')) {
+    function tinyfm_clip_abs($p)
+    {
+        $dir = realpath(dirname($p));
+        $dir = $dir !== false ? $dir : dirname($p);
+        return rtrim(str_replace('\\', '/', $dir), '/') . '/' . basename($p);
+    }
+
+    function tinyfm_clip_unique($dest, $is_dir)
+    {
+        $dir = rtrim(dirname($dest), '/\\') . '/';
+        $base = basename($dest);
+        $ext = '';
+        $dot = $is_dir ? false : strrpos($base, '.');
+        if ($dot !== false && $dot > 0) {
+            $ext = substr($base, $dot);
+            $base = substr($base, 0, $dot);
+        }
+        for ($i = 1; $i < 1000; $i++) {
+            $c = $dir . $base . ' (' . $i . ')' . $ext;
+            if (!file_exists($c) && !is_link($c)) {
+                return $c;
+            }
+        }
+        return $dir . $base . ' (' . uniqid() . ')' . $ext;
+    }
+
+    // Subfolders of $base as "$prefix<name>", for the copy-dialog datalist
+    function tinyfm_clip_dirs($base, $prefix, $limit = 300)
+    {
+        $out = array();
+        $h = @opendir($base);
+        if ($h === false) {
+            return $out;
+        }
+        while (($e = readdir($h)) !== false && count($out) < $limit) {
+            if ($e !== '.' && $e !== '..' && @is_dir($base . '/' . $e)) {
+                $out[] = $prefix . $e;
+            }
+        }
+        closedir($h);
+        natcasesort($out);
+        return array_values($out);
+    }
+
+    function tinyfm_clip_paste($is_admin, $mjd_root)
+    {
+        $clip = isset($_SESSION['tinyfm_clip']['items']) && is_array($_SESSION['tinyfm_clip']['items'])
+            ? $_SESSION['tinyfm_clip'] : null;
+        if ($clip === null || FM_READONLY) {
+            return;
+        }
+        $move = !empty($clip['move']);
+        $allowed = function ($p) use ($is_admin, $mjd_root) {
+            return $is_admin || ($mjd_root && tinyfm_xfer_inside($p, $mjd_root));
+        };
+        $target = realpath(FM_ROOT_PATH . (FM_PATH !== '' ? '/' . FM_PATH : ''));
+        if ($target === false || !is_dir($target) || !$allowed($target)) {
+            fm_set_msg(tinyfm_t('clip_admin'), 'error');
+            return;
+        }
+        $notes = array();
+        $left = array();
+        $errors = 0;
+        foreach ($clip['items'] as $src) {
+            $src = (string)$src;
+            if (!file_exists($src) && !is_link($src)) {
+                $notes[] = sprintf(tinyfm_t('clip_missing'), '<b>' . fm_enc($src) . '</b>');
+                $errors++;
+                continue;
+            }
+            if (!$allowed($src)) {
+                $notes[] = tinyfm_t('clip_admin');
+                $errors++;
+                $left[] = $src;
+                continue;
+            }
+            $is_dir = is_dir($src) && !is_link($src);
+            $dest = rtrim(str_replace('\\', '/', $target), '/') . '/' . basename($src);
+            if ($move && tinyfm_xfer_norm($dest) === tinyfm_xfer_norm($src)) {
+                continue; // already here
+            }
+            if ($is_dir && tinyfm_xfer_inside($target, $src)) {
+                $notes[] = sprintf(tinyfm_t('clip_into_self'), '<b>' . fm_enc(basename($src)) . '</b>');
+                $errors++;
+                $left[] = $src;
+                continue;
+            }
+            if (file_exists($dest) || is_link($dest)) {
+                $dest = tinyfm_clip_unique($dest, $is_dir);
+                $notes[] = sprintf(tinyfm_t('clip_renamed'), '<b>' . fm_enc(basename($dest)) . '</b>');
+            }
+            $ok = $move ? (@rename($src, $dest) || tinyfm_xfer_move($src, $dest)) : fm_rcopy($src, $dest);
+            if (!$ok) {
+                $errors++;
+                $left[] = $src;
+            }
+        }
+        if ($move) {
+            if ($left) {
+                $_SESSION['tinyfm_clip']['items'] = $left;
+            } else {
+                unset($_SESSION['tinyfm_clip']);
+            }
+        }
+        $msg = tinyfm_t(($move ? 'clip_moved' : 'clip_copied') . ($errors === 0 ? '' : '_err'));
+        fm_set_msg($msg . ($notes ? '<br>' . implode('<br>', $notes) : ''), $errors === 0 ? 'ok' : 'error');
+    }
+
+    function tinyfm_clip_run($is_admin, $mjd_root, $roots)
+    {
+        if (!defined('FM_ROOT_PATH') || session_status() !== PHP_SESSION_ACTIVE || !function_exists('fm_rcopy')
+            || empty($_SESSION['token']) || !isset($_POST['token'])
+            || !hash_equals((string)$_SESSION['token'], (string)$_POST['token'])
+        ) {
+            return;
+        }
+        @set_time_limit(0);
+        @ignore_user_abort(true);
+        $op = isset($_POST['op']) ? (string)$_POST['op'] : '';
+        $cur = FM_ROOT_PATH . (FM_PATH !== '' ? '/' . FM_PATH : '');
+        if (!headers_sent()) {
+            header('Content-Type: application/json; charset=utf-8');
+        }
+        if ($op === 'dirs') {
+            $d = isset($_POST['d']) ? trim((string)$_POST['d']) : '';
+            $abs = tinyfm_copy_abs($d, $roots);
+            if ($abs !== null) {
+                $list = $is_admin ? tinyfm_clip_dirs($abs, rtrim(str_replace('\\', '/', $abs), '/') . '/') : array();
+            } else {
+                $rel = fm_clean_path($d);
+                $list = tinyfm_clip_dirs(FM_ROOT_PATH . ($rel !== '' ? '/' . $rel : ''), $rel !== '' ? $rel . '/' : '');
+            }
+            echo json_encode($list);
+            return;
+        }
+        if ($op === 'copy' || ($op === 'cut' && !FM_READONLY)) {
+            $items = array();
+            $files = isset($_POST['file']) && is_array($_POST['file']) ? $_POST['file'] : array();
+            foreach ($files as $f) {
+                $f = fm_clean_path((string)$f);
+                if ($f !== '' && (file_exists($cur . '/' . $f) || is_link($cur . '/' . $f))) {
+                    $items[] = tinyfm_clip_abs($cur . '/' . $f);
+                }
+            }
+            if ($items) {
+                $_SESSION['tinyfm_clip'] = array('items' => $items, 'move' => $op === 'cut');
+                fm_set_msg(sprintf(tinyfm_t('clip_added'), count($items)));
+            } else {
+                fm_set_msg(lng('Nothing selected'), 'alert');
+            }
+        } elseif ($op === 'clear') {
+            unset($_SESSION['tinyfm_clip']);
+        } elseif ($op === 'paste') {
+            tinyfm_clip_paste($is_admin, $mjd_root);
+        }
+        echo '{"ok":1}';
+    }
+
+    // Buttons in the list's group bar, clipboard strip above the list, datalist in the copy dialog
+    function tinyfm_clip_ui($buffer)
+    {
+        global $tinyfm_roots;
+        if ($buffer === '' || !defined('FM_PATH') || !function_exists('fm_enc') || strpos($buffer, '</body>') === false) {
+            return $buffer;
+        }
+        $js = false;
+        $list_form = '<form action="" method="post" class="pt-3">';
+        if (!FM_READONLY && strpos($buffer, $list_form) !== false && strpos($buffer, 'id="main-table"') !== false) {
+            $btn = '<a href="#" class="btn btn-small btn-outline-primary btn-2" data-tinyfm-clip="%s"><i class="fa %s"></i> %s </a>';
+            $buffer = preg_replace('#(<a href="javascript:document\.getElementById\(\'a-copy\'\)\.click\(\);"[^>]*>.*?</a>)#s',
+                '$1' . sprintf($btn, 'copy', 'fa-clipboard', fm_enc(tinyfm_t('clip_copy')))
+                . sprintf($btn, 'cut', 'fa-scissors', fm_enc(tinyfm_t('clip_cut'))), $buffer, 1);
+            $clip = isset($_SESSION['tinyfm_clip']['items']) && is_array($_SESSION['tinyfm_clip']['items'])
+                ? $_SESSION['tinyfm_clip'] : null;
+            if ($clip && $clip['items']) {
+                $items = $clip['items'];
+                $names = array();
+                foreach (array_slice($items, 0, 30) as $it) {
+                    $names[] = basename((string)$it);
+                }
+                $move = !empty($clip['move']);
+                $info = sprintf(tinyfm_t($move ? 'clip_info_cut' : 'clip_info'), count($items), dirname((string)$items[0]));
+                $strip = '<div class="alert alert-secondary d-flex flex-wrap align-items-center py-2 px-3 mb-2" id="tinyfm-clip" style="gap:.5rem">'
+                    . '<span class="me-auto" style="overflow-wrap:anywhere" title="' . fm_enc(implode("\n", $names)) . '">'
+                    . '<i class="fa ' . ($move ? 'fa-scissors' : 'fa-clipboard') . '"></i> ' . fm_enc($info) . '</span>'
+                    . '<button type="button" class="btn btn-sm btn-success" data-tinyfm-clip="paste"><i class="fa fa-paste"></i> '
+                    . fm_enc(tinyfm_t($move ? 'clip_move' : 'clip_paste')) . '</button>'
+                    . '<button type="button" class="btn btn-sm btn-outline-secondary" data-tinyfm-clip="clear"><i class="fa fa-times"></i> '
+                    . fm_enc(tinyfm_t('clip_clear')) . '</button></div>';
+                $buffer = str_replace($list_form, $strip . $list_form, $buffer);
+            }
+            $js = true;
+        }
+        if (strpos($buffer, 'id="inp_copy_to"') !== false) {
+            $opts = '';
+            $cur_root = tinyfm_xfer_norm(FM_ROOT_PATH);
+            foreach ((array)$tinyfm_roots as $p => $t) {
+                if (tinyfm_xfer_norm($p) !== '' && tinyfm_xfer_norm($p) !== $cur_root) {
+                    $opts .= '<option class="tinyfm-root" value="' . fm_enc((string)$p) . '" label="' . fm_enc((string)$t . ' — ' . $p) . '"></option>';
+                }
+            }
+            foreach (tinyfm_clip_dirs(FM_ROOT_PATH, '') as $d) {
+                $opts .= '<option value="' . fm_enc($d) . '"></option>';
+            }
+            $buffer = preg_replace('#<input type="text" name="copy_to" id="inp_copy_to"#',
+                '<input type="text" name="copy_to" id="inp_copy_to" list="tinyfm-dirs" autocomplete="off" style="min-width:min(100%,24rem)"', $buffer, 1);
+            $buffer = preg_replace('#(<input type="text" name="copy_to" id="inp_copy_to"[^>]*>)#',
+                '$1<datalist id="tinyfm-dirs">' . $opts . '</datalist> <small class="text-muted">' . fm_enc(tinyfm_t('copy_to_hint')) . '</small>',
+                $buffer, 1);
+            $js = true;
+        }
+        if (!$js) {
+            return $buffer;
+        }
+        $script = '<script>(function(){'
+            . 'var url=location.pathname+location.search;'
+            . 'function tok(){var t=document.querySelector(\'input[name="token"]\');return window.csrf||(t?t.value:"");}'
+            . 'function post(data){var fd=new FormData();fd.append("ajax","1");fd.append("token",tok());fd.append("type","tinyfm_clip");'
+            . 'for(var k in data){var v=data[k];if(Array.isArray(v)){v.forEach(function(x){fd.append(k+"[]",x);});}else{fd.append(k,v);}}'
+            . 'return fetch(url,{method:"POST",body:fd,credentials:"same-origin"});}'
+            . 'document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest("[data-tinyfm-clip]");if(!b)return;'
+            . 'e.preventDefault();var op=b.getAttribute("data-tinyfm-clip"),files=[];'
+            . 'if(op==="copy"||op==="cut"){document.querySelectorAll(\'#main-table input[name="file[]"]:checked\').forEach(function(c){files.push(c.value);});}'
+            . 'b.classList.add("disabled");b.style.pointerEvents="none";'
+            . 'var done=function(){location.reload();};post({op:op,file:files}).then(done,done);});'
+            . 'var inp=document.getElementById("inp_copy_to"),dl=document.getElementById("tinyfm-dirs");if(!inp||!dl)return;'
+            . 'var last=null,tm;function upd(){var v=inp.value,i=Math.max(v.lastIndexOf("/"),v.lastIndexOf("\\\\")),d=i<0?"":v.slice(0,i+1);'
+            . 'if(d===last)return;last=d;post({op:"dirs",d:d}).then(function(r){return r.json();}).then(function(list){'
+            . 'dl.querySelectorAll("option:not(.tinyfm-root)").forEach(function(o){o.remove();});'
+            . 'list.forEach(function(p){var o=document.createElement("option");o.value=p;dl.appendChild(o);});}).catch(function(){});}'
+            . 'inp.addEventListener("input",function(){clearTimeout(tm);tm=setTimeout(upd,200);});'
+            . 'inp.addEventListener("focus",function(){inp.select();upd();});'
+            . '})();</script>';
+        $pos = strrpos($buffer, '</body>');
+        return substr($buffer, 0, $pos) . $script . substr($buffer, $pos);
+    }
+}
+if (isset($_POST['ajax'], $_POST['type']) && $_POST['type'] === 'tinyfm_clip') {
+    register_shutdown_function('tinyfm_clip_run', $tinyfm_is_admin, $tinyfm_mjd_root, $tinyfm_roots);
 }
 
 // Скачивание файлов TFM делает while (ob_get_level()) ob_end_clean(); —
