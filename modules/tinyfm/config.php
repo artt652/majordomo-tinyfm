@@ -524,7 +524,31 @@ if (!function_exists('tinyfm_editor_fix')) {
             . 'el.style.height=Math.max(200,window.innerHeight-top-15)+"px";'
             . 'if(window.ace&&el.env&&el.env.editor){el.env.editor.resize();}}'
             . 'window.addEventListener("load",fit);window.addEventListener("resize",fit);'
-            . 'if(document.readyState!=="loading"){setTimeout(fit,0);}})();</script>';
+            . 'if(document.readyState!=="loading"){setTimeout(fit,0);}})();</script>'
+            // HTML mode: the ace worker checks a copy of the text with MajorDoMo template syntax
+            // (<#..#>, [#..#]) masked to same-length filler, so positions match and real errors on
+            // template lines stay visible. Bare "&" in URLs (valid HTML5) is not reported; in
+            // templates (page fragments, [#if#] branches) structure errors become warnings.
+            . '<script>'
+            . '(function(){var ed=window.editor;if(!ed||!ed.session||!window.ace)return;'
+            . 'var WC=ace.require("ace/worker/worker_client").WorkerClient,Doc=ace.require("ace/document").Document;'
+            . 'var RT=/<#|\[#/,TREE=/end tag|start tag|table|adoption agency|voodoo|duplicate attribute|closing tag|doctype/i;'
+            . 'function rep(t,re,f){var p;do{p=t;t=t.replace(re,f);}while(t!==p);return t;}'
+            . 'function mask(t){'
+            . ' t=rep(t,/<#((?:(?!<#)[^#])*)#>/g,function(m){return m.replace(/[^\n]/g,"x");});'
+            . ' return rep(t,/\[#((?:(?!\[#)[^#])*)#\]/g,function(m,v){return m.replace(/[^\n]/g,/^[A-Z0-9_.]+$/.test(v)?"x":" ");});}'
+            . 'function cw(s){var d=new Doc(mask(s.getValue())),w=new WC(["ace"],"ace/mode/html_worker","Worker"),tm;'
+            . ' w.attachToDocument(d);'
+            . ' function sync(){clearTimeout(tm);tm=setTimeout(function(){var v=mask(s.getValue());if(v!==d.getValue())d.setValue(v);},150);}'
+            . ' s.on("change",sync);'
+            . ' w.on("error",function(e){var tpl=RT.test(s.getValue()),a=[];'
+            . '  for(var i=0;i<e.data.length;i++){var x=e.data[i];if(/^Named entity expected/.test(x.text))continue;'
+            . '   if(tpl&&/^Unexpected End of file\. Expected DOCTYPE/.test(x.text))continue;if(tpl&&x.type==="error"&&TREE.test(x.text))x.type="warning";a.push(x);}s.setAnnotations(a);});'
+            . ' w.on("terminate",function(){clearTimeout(tm);s.off("change",sync);s.clearAnnotations();});return w;}'
+            . 'function hook(){var s=ed.session,m=s.$mode;if(!m||s.$modeId!=="ace/mode/html"||m.$tfmWorker)return;'
+            . ' m.$tfmWorker=1;m.createWorker=cw;if(s.$useWorker){s.$stopWorker();s.$startWorker();}}'
+            . 'ed.session.on("changeMode",hook);hook();})();'
+            . '</script>';
         return substr($buffer, 0, $pos) . $fix . substr($buffer, $pos);
     }
 }
